@@ -11,6 +11,7 @@ from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field, field_validator
 
 from src.app.security import RequestBoundaryMiddleware
+from src.app.scanning import ScanResponse, ingest_results, project_scanner, scan_sources
 
 MAX_PROMPT_LENGTH = 10_000
 
@@ -260,6 +261,8 @@ def create_app() -> FastAPI:
                 "value_error": "Prompt must contain non-whitespace characters",
                 "json_invalid": "Invalid JSON body",
             }
+            if request.url.path != "/analyze":
+                messages = {"missing": "Field required", "json_invalid": "Invalid JSON body"}
             issues.append(
                 {"loc": location, "type": error["type"], "msg": messages.get(error["type"], "Invalid request body")}
             )
@@ -278,6 +281,18 @@ def create_app() -> FastAPI:
             **{code: {"model": ErrorResponse} for code in (401, 413, 429, 500)},
         },
     )
+    for path, endpoint in (
+        ("/scan", scan_sources), ("/scan/results", ingest_results),
+        ("/scan/project", project_scanner(os.getenv("SCAN_ROOT"))),
+    ):
+        application.add_api_route(
+            path, endpoint, methods=["POST"], response_model=ScanResponse,
+            dependencies=[Depends(authorize)] if api_key else [],
+            responses={
+                422: {"model": ValidationResponse},
+                **{code: {"model": ErrorResponse} for code in (400, 401, 403, 413, 429, 500)},
+            },
+        )
     application.add_middleware(RequestBoundaryMiddleware)
     return application
 
