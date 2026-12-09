@@ -114,6 +114,7 @@ def test_tf_detect_wildcard_action_and_resource():
 {
   "Statement": [
     {
+      "Effect": "Allow",
       "Action": "*",
       "Resource": "*"
     }
@@ -152,6 +153,10 @@ def test_tf_safe_example_no_iam_findings():
 
 resource "aws_s3_bucket_public_access_block" "good_block" {
   bucket = aws_s3_bucket.good.id
+  block_public_acls = true
+  block_public_policy = true
+  ignore_public_acls = true
+  restrict_public_buckets = true
 }
 '''
     findings = scan_terraform(Path("safe.tf"), tf)

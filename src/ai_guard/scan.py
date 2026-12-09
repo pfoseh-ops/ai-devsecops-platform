@@ -1,6 +1,8 @@
 import argparse
+import json
+import os
 import re
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable, List
 import yaml
@@ -14,89 +16,133 @@ class Finding:
     rule: str
     message: str
     recommendation: str
+    line: int | None = None
+    resource: str | None = None
+    evidence: str | None = None
 
 
 def iter_files(target: Path) -> Iterable[Path]:
-    skip = {".git", ".venv", "__pycache__", "node_modules", "reports"}
-    allowed_suffixes = {".tf", ".yaml", ".yml", ".json", ".Dockerfile"}
-    scanning_insecure_examples = "examples" in target.parts and "insecure" in target.parts
-    for path in target.rglob("*"):
-        if any(part in skip for part in path.parts):
-            continue
-        if not scanning_insecure_examples and "examples" in path.parts and "insecure" in path.parts:
-            continue
-        if path.is_file() and (path.suffix in allowed_suffixes or path.name == "Dockerfile"):
-            yield path
+    skip = {".git", ".venv", "venv", ".terraform", "__pycache__", "node_modules", "reports", ".pytest_cache", ".ruff_cache"}
+
+    def walk_error(error):
+        raise error
+
+    for directory, dirs, names in os.walk(target, followlinks=False, onerror=walk_error):
+        dirs[:] = sorted(d for d in dirs if d not in skip and not linked(Path(directory) / d))
+        for name in sorted(names):
+            path = Path(directory) / name
+            if not linked(path) and path.is_file() and (path.suffix in {".tf", ".yaml", ".yml"} or name == "Dockerfile"):
+                yield path
 
 
-def scan_terraform(path: Path, text: str) -> List[Finding]:
-    findings: List[Finding] = []
-    # Existing checks
-    if 'resource "aws_s3_bucket_public_access_block"' not in text and 'resource "aws_s3_bucket"' in text:
-        findings.append(Finding(
-            "high", str(path), "TF-AWS-S3-001",
-            "S3 bucket exists without an aws_s3_bucket_public_access_block resource.",
-            "Add aws_s3_bucket_public_access_block with block_public_acls, block_public_policy, ignore_public_acls, and restrict_public_buckets set to true."
-        ))
-    if re.search(r'0\.0\.0\.0/0', text) and re.search(r'from_port\s*=\s*(22|3389)', text):
-        findings.append(Finding(
-            "critical", str(path), "TF-NET-001",
-            "SSH/RDP appears open to the internet.",
-            "Restrict admin access to VPN, bastion, or approved corporate CIDR ranges."
-        ))
-    if re.search(r'instance_type\s*=\s*"(p\d|g\d|trn|inf)', text):
-        findings.append(Finding(
-            "medium", str(path), "COST-GPU-001",
-            "GPU/accelerator instance detected. These are expensive if left idle.",
-            "Tag workloads, enable schedules, monitor utilization, and use autoscaling/spot where appropriate."
-        ))
-    if re.search(r'password\s*=\s*"[^"$]', text, re.IGNORECASE):
-        findings.append(Finding(
-            "critical", str(path), "SECRET-001",
-            "Possible hardcoded password found in Terraform.",
-            "Move secrets to AWS Secrets Manager, GCP Secret Manager, Azure Key Vault, or HashiCorp Vault."
-        ))
+def linked(path: Path) -> bool:
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
 
-    # IAM and policy checks
-    # Detect creation of long-lived access keys
-    if 'resource "aws_iam_access_key"' in text or re.search(r'resource\s+"aws_iam_access_key"', text):
-        findings.append(Finding(
-            "critical", str(path), "IAM-KEY-001",
-            "Long-lived IAM access key resource detected.",
-            "Avoid creating long-lived IAM access keys in IaC; prefer IAM Roles, instance profiles, or short-lived credentials."
-        ))
 
-    # Detect AdministratorAccess attachments
-    if 'AdministratorAccess' in text or 'arn:aws:iam::aws:policy/AdministratorAccess' in text:
-        findings.append(Finding(
-            "high", str(path), "IAM-ADMIN-001",
-            "Attachment of AdministratorAccess policy detected.",
-            "Avoid attaching AdministratorAccess; apply least-privilege policies scoped to required actions and resources."
-        ))
+LIMITATIONS = (
+    "Static source checks only; no Terraform evaluation, plan/state inspection, module expansion, or live AWS inspection. "
+    "Terraform associations use direct references or literal bucket names within one directory; variables, locals, "
+    "count/for_each, provider differences and computed references are not resolved. Missing controls describe scanned "
+    "source only, not effective cloud exposure. Policy conditions are not evaluated. Locations identify offending "
+    "attributes, policy assignments, or resource declarations for missing settings; unknown locations remain null. "
+    "Kubernetes and Docker checks cover a limited subset. No findings does not prove safety."
+)
 
-    # Detect wildcard Action and Resource in policies
-    if (re.search(r'"Action"\s*:\s*"\*"', text) or re.search(r'Action\s*=\s*"\*"', text)) and (
-        re.search(r'"Resource"\s*:\s*"\*"', text) or re.search(r'Resource\s*=\s*"\*"', text)
-    ):
-        findings.append(Finding(
-            "critical", str(path), "IAM-WILD-001",
-            "IAM policy contains wildcard Action and Resource.",
-            "Avoid using '*' for Action and Resource; scope permissions to the minimum necessary."
-        ))
 
-    # Detect S3 bucket policy with wildcard Principal
-    if 'resource "aws_s3_bucket_policy"' in text:
-        if re.search(r'"Principal"\s*:\s*"\*"', text) or re.search(r'Principal\s*=\s*"\*"', text) or re.search(r'"Principal"\s*:\s*\{\s*"\*"', text):
-            findings.append(Finding(
-                "high", str(path), "TF-AWS-S3-POL-001",
-                "S3 bucket policy uses a wildcard Principal '*'.",
-                "Restrict S3 bucket policies to specific principals or roles; avoid anonymous or public access in bucket policies."
-            ))
+def scan_files(files: dict[str, str]) -> List[Finding]:
+    from src.ai_guard.terraform import scan_terraform_files
 
+    findings = scan_terraform_files({p: text for p, text in files.items() if p.endswith(".tf")})
+    for name, text in sorted(files.items()):
+        path = Path(name)
+        if path.suffix in {".yaml", ".yml"}:
+            try:
+                findings.extend(scan_kubernetes(path, text))
+            except (yaml.YAMLError, AttributeError, TypeError, ValueError, RecursionError):
+                raise ValueError(f"Invalid YAML structure in {name}") from None
+        elif path.name == "Dockerfile":
+            findings.extend(scan_dockerfile(path, text))
     return findings
 
 
+def read_project(target: Path) -> dict[str, str]:
+    """Discover a local checkout without executing code or following links."""
+    if not target.is_dir():
+        raise ValueError("Scan target must be an existing directory")
+    files, total = {}, 0
+    root = target.resolve()
+    for path in iter_files(root):
+        if not path.resolve().is_relative_to(root):
+            raise ValueError("Source path escapes scan root")
+        if len(files) >= 1000:
+            raise ValueError("Project exceeds 1000 supported files")
+        with path.open("rb") as stream:
+            data = stream.read(1_000_001)
+        total += len(data)
+        if len(data) > 1_000_000 or total > 10_000_000:
+            raise ValueError("Project exceeds 1 MB per file or 10 MB total")
+        files[path.relative_to(root).as_posix()] = data.decode("utf-8-sig")
+    return files
+
+
+def scan_terraform(path: Path, text: str) -> List[Finding]:
+    from src.ai_guard.terraform import scan_terraform_files
+
+    return scan_terraform_files({path.as_posix(): text})
+
 def scan_kubernetes(path: Path, text: str) -> List[Finding]:
+    findings = []
+
+    def child(node, key):
+        if isinstance(node, yaml.MappingNode):
+            return next((value for name, value in node.value if name.value == key), None)
+        return None
+
+    def descend(node, keys):
+        for key in keys:
+            node = child(node, key)
+        return node
+
+    fields = {
+        "K8S-IMG-001": ("image",), "K8S-SEC-001": ("securityContext", "privileged"),
+        "K8S-SEC-002": ("securityContext", "runAsNonRoot"), "K8S-RES-001": ("resources",),
+        "K8S-REL-001": ("readinessProbe",), "K8S-REL-002": ("livenessProbe",),
+        "K8S-SEC-003": ("securityContext", "allowPrivilegeEscalation"),
+        "K8S-SEC-CAP-001": ("securityContext", "capabilities", "add"),
+        "K8S-SEC-HOSTNET": ("hostNetwork",), "K8S-SEC-HOSTPID": ("hostPID",),
+        "K8S-SEC-004": ("volumes",), "K8S-SVC-001": ("type",),
+    }
+    for doc, node in zip(yaml.safe_load_all(text), yaml.compose_all(text)):
+        if doc is None:
+            continue
+        if not isinstance(doc, dict):
+            raise ValueError("Expected YAML object")
+        kind = doc.get("kind", "Unknown")
+        metadata = doc.get("metadata") or {}
+        resource = f"{kind}/{metadata.get('name', 'unnamed')}"
+        spec = child(node, "spec")
+        if kind in {"Deployment", "StatefulSet", "DaemonSet"}:
+            spec = descend(spec, ("template", "spec"))
+        containers = child(spec, "containers")
+        for finding in _scan_kubernetes_values(path, yaml.safe_dump(doc)):
+            anchor, identity = spec or node, resource
+            if isinstance(containers, yaml.SequenceNode):
+                for container in containers.value:
+                    name = child(container, "name")
+                    label = name.value if name else "container"
+                    if finding.message.startswith(resource + "/" + label + " "):
+                        anchor, identity = container, resource + "/" + label
+                        break
+            location = descend(anchor, fields.get(finding.rule, ())) or anchor
+            finding.file = path.as_posix()
+            finding.line = location.start_mark.line + 1
+            finding.resource = identity
+            finding.evidence = finding.message
+            findings.append(finding)
+    return findings
+
+
+def _scan_kubernetes_values(path: Path, text: str) -> List[Finding]:
     findings: List[Finding] = []
     try:
         docs = list(yaml.safe_load_all(text))
@@ -237,24 +283,38 @@ def scan_kubernetes(path: Path, text: str) -> List[Finding]:
 
 def scan_dockerfile(path: Path, text: str) -> List[Finding]:
     findings = []
-    if re.search(r'^USER\s+root\b', text, re.MULTILINE) or 'USER ' not in text:
+    stage, anchor, user, users = None, None, None, {}
+    for line, raw in enumerate(text.splitlines(), 1):
+        match = re.match(r"^\s*(FROM|USER)\s+(.+?)\s*$", raw, re.IGNORECASE)
+        if not match:
+            continue
+        instruction, value = match[1].upper(), match[2]
+        if instruction == "FROM":
+            if stage is not None:
+                users[stage] = user
+            parts = value.split()
+            base = next((part for part in parts if not part.startswith("--")), "")
+            stage = parts[-1] if len(parts) >= 3 and parts[-2].upper() == "AS" else f"stage-{line}"
+            user, anchor = users.get(base), line
+            if base.endswith(":latest"):
+                findings.append(Finding(
+                    "high", path.as_posix(), "DOCKER-IMG-001", "Dockerfile uses latest base image tag.",
+                    "Pin this FROM image to a reviewed version or digest.", line, stage, "FROM image uses :latest",
+                ))
+        elif instruction == "USER":
+            user, anchor = value, line
+    if user is None or user.split(":")[0] in {"root", "0"} or "$" in user:
+        message = "Final stage does not establish a static non-root USER; base-image defaults are not inspected."
         findings.append(Finding(
-            "medium", str(path), "DOCKER-SEC-001",
-            "Dockerfile does not clearly run as a non-root user.",
-            "Create a non-root user and set USER before starting the application."
-        ))
-    if re.search(r'FROM\s+[^\n:]+:latest', text):
-        findings.append(Finding(
-            "high", str(path), "DOCKER-IMG-001",
-            "Dockerfile uses latest base image tag.",
-            "Pin the base image version to improve repeatability and supply-chain control."
+            "medium", path.as_posix(), "DOCKER-SEC-001", message,
+            "Create a non-root user and set USER in the final stage before starting the application.",
+            anchor, stage, message,
         ))
     return findings
 
-
 def ai_style_summary(findings: List[Finding]) -> str:
     if not findings:
-        return "No high-risk issues were detected. The deployment artifacts look acceptable for a starter baseline."
+        return "No findings from the implemented static checks. This does not prove the project is secure."
     critical = sum(1 for f in findings if f.severity == "critical")
     high = sum(1 for f in findings if f.severity == "high")
     medium = sum(1 for f in findings if f.severity == "medium")
@@ -273,6 +333,8 @@ def write_report(findings: List[Finding], output: Path) -> None:
         "",
         ai_style_summary(findings),
         "",
+        LIMITATIONS,
+        "",
         "## Findings",
         "",
     ]
@@ -284,6 +346,9 @@ def write_report(findings: List[Finding], output: Path) -> None:
                 f"### {f.severity.upper()} — {f.rule}",
                 "",
                 f"**File:** `{f.file}`",
+                f"**Line:** {f.line if f.line is not None else 'unavailable'}",
+                f"**Resource:** `{f.resource or 'unavailable'}`",
+                f"**Evidence:** {f.evidence or f.message}",
                 "",
                 f"**Issue:** {f.message}",
                 "",
@@ -298,21 +363,24 @@ def main():
     parser.add_argument("--target", default=".", help="Directory to scan")
     parser.add_argument("--output", default="reports/devsecops-report.md", help="Report output path")
     parser.add_argument("--fail-on", choices=["low", "medium", "high", "critical"], default=None)
+    parser.add_argument("--format", choices=["markdown", "json"], default="markdown")
     args = parser.parse_args()
 
     target = Path(args.target).resolve()
-    findings: List[Finding] = []
-
-    for path in iter_files(target):
-        text = path.read_text(encoding="utf-8", errors="ignore")
-        if path.suffix == ".tf":
-            findings.extend(scan_terraform(path, text))
-        if path.suffix in {".yaml", ".yml"}:
-            findings.extend(scan_kubernetes(path, text))
-        if path.name == "Dockerfile":
-            findings.extend(scan_dockerfile(path, text))
-
-    write_report(findings, Path(args.output))
+    try:
+        files = read_project(target)
+        findings = scan_files(files)
+    except (OSError, ValueError, RecursionError) as error:
+        parser.exit(2, f"Scan incomplete: {type(error).__name__}. Check file access, syntax, encoding and size limits.\n")
+    output = Path(args.output)
+    if args.format == "json":
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps({"scanner": "builtin-heuristics", "files_scanned": sorted(files),
+                                      "findings": [asdict(f) for f in findings], "limitations": LIMITATIONS}, indent=2),
+                          encoding="utf-8")
+    else:
+        write_report(findings, output)
+    print(f"Scanned {len(files)} supported files relative to {target}")
     print(ai_style_summary(findings))
     print(f"Report written to {args.output}")
 

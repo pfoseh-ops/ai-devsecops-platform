@@ -29,6 +29,91 @@ Start with [local setup](#local-setup). For release decisions, see the
 The analyzers provide heuristic indicators, not a complete security scanner,
 semantic understanding of prompts, or a compliance certification.
 
+## Source-backed findings
+
+Scan a local project or cloned repository without copying files into Swagger:
+
+```powershell
+python -m src.ai_guard.scan --target . --format json --output reports/source-scan.json
+```
+
+Use `--target path/to/checkout` for another checkout, `--format markdown` for a
+readable report, and `--fail-on high` to exit with code 1 on high/critical findings.
+Read/syntax/size failures exit with code 2; a failed scan is not a clean result.
+The scanner never clones a URL, executes project code, runs Terraform, or contacts AWS.
+
+For Swagger, enable local project access before starting the API:
+
+```powershell
+$env:SCAN_ROOT = (Get-Location).Path
+python -m uvicorn src.app.main:app --reload --host 127.0.0.1 --port 8000 --no-access-log --log-config config/logging.json --no-proxy-headers
+```
+
+Open `http://127.0.0.1:8000/docs`, select **POST /scan/project**, and submit
+`{"path":"."}` for the configured root or `{"path":"terraform"}` for a subdirectory.
+The root is on the **API server's filesystem**, not the browser's computer. The
+endpoint is disabled unless `SCAN_ROOT` is configured; keep local use bound to
+loopback. It shares API-key authentication when configured. Arbitrary absolute
+paths, parent traversal, and linked project directories are rejected.
+
+Discovery includes `.tf`, `.yaml`, `.yml`, and files named `Dockerfile`, including
+insecure examples under the requested target. It skips symlinks/junctions and
+`.git`, `.venv`, `venv`, `.terraform`, `__pycache__`, `node_modules`, `reports`,
+`.pytest_cache`, and `.ruff_cache` directories. It does not use `.gitignore`.
+Limits are 1,000 supported files, 1 MB per file, and 10 MB total (UTF-8).
+`files_scanned` lists inspected paths relative to the requested target; an empty
+list means no supported files were found. Non-Kubernetes YAML is inspected but
+does not receive Kubernetes findings. For production templates alone, target
+`terraform` or `k8s` rather than the repository's intentionally vulnerable examples.
+
+`POST /scan` scans submitted file contents (up to 50 Terraform `.tf`, Kubernetes
+`.yaml`/`.yml`, or `Dockerfile` files). Paths are repository-relative labels; the
+server scans the supplied contents, not those paths on disk. Example body:
+
+```json
+{"files":[{"path":"infra/main.tf","content":"resource \"aws_s3_bucket\" \"demo\" {\n  acl = \"public-read\"\n}\nresource \"aws_cloudtrail\" \"trail\" {\n  enable_logging = false\n}"}]}
+```
+
+The response includes separate findings with `rule`, `severity`, `message`, `file`,
+`line`, `resource`, `evidence`, and `recommendation`. Lines are one-based. Explicit
+settings point to the offending attribute; policy findings point to the policy
+assignment. Missing controls point to the relevant resource/container declaration
+and explicitly state what is missing. Unknown locations remain null. Terraform
+resource addresses identify source declarations, not verified AWS resource IDs.
+Evidence describes the matched configuration; detected password values are redacted.
+
+Terraform checks combine files **only within the same directory**. Public access
+blocks match individual buckets by direct `.id`/`.bucket` reference or matching
+literal bucket name. Unrelated blocks cannot suppress a missing-control finding.
+All four block settings are checked separately for missing, false, or unresolved
+values. Unresolved references and `count`/`for_each` or provider differences are
+reported as uncertainty, not established protection. This follows the provider's
+[public access block settings](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/s3_bucket_public_access_block).
+
+The bounded token reader skips comments and string/heredoc contents as code. It
+does **not** fully parse/validate or evaluate HCL, resolve variables/locals/functions,
+expand modules/instances, read plan/state, model override files, or inspect live AWS.
+Unsupported expressions can produce unknown results or missed findings. Account
+controls, AWS defaults, ownership controls and policy conditions may change effective
+access; missing source configuration does not establish public exposure. IAM checks
+inspect literal JSON/heredoc or `jsonencode` Allow statements independently; Deny
+statements do not imply public access. Conditional wildcard principals require review.
+Kubernetes checks cover Pods, Deployments, StatefulSets, DaemonSets and Services;
+Docker checks do not inspect base-image metadata. No findings does not prove safety.
+
+`POST /scan/results` accepts normalized results from another scanner:
+
+```json
+{"scanner":"cloud-audit","findings":[{"rule":"S3-PUBLIC","severity":"high","message":"Public bucket ACL","resource":"arn:aws:s3:::example","evidence":"ACL grants AllUsers read access","recommendation":"Remove the public grant and enable S3 Block Public Access."}]}
+```
+
+Each imported finding must identify a file or resource. A line requires a file;
+unknown lines remain null. Imported evidence is caller-supplied and returned
+without independent verification: redact sensitive values before submission.
+Raw vendor report formats require conversion to this schema. All scan endpoints use
+the same API key, rate limit, and 128 KiB request-body limit as `/analyze`.
+`/analyze` continues to analyze descriptions only and does not assign source locations.
+
 ## Security Controls
 
 - X-Content-Type-Options

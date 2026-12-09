@@ -45,7 +45,7 @@ class RequestBoundaryMiddleware:
             await JSONResponse({"detail": detail}, status_code=code, headers=headers)(scope, receive, secure_send)
 
         try:
-            if scope["path"].rstrip("/") == "/analyze" and scope["method"] == "POST":
+            if scope["path"].rstrip("/") in {"/analyze", "/scan", "/scan/results", "/scan/project"} and scope["method"] == "POST":
                 now = monotonic()
                 while self.requests and self.requests[0] <= now - 60:
                     self.requests.popleft()
